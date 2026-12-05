@@ -1,0 +1,808 @@
+"""Lõi xử lý ảnh của Face Composer (không phụ thuộc Streamlit)."""
+"""
+Thuật toán ghép khuôn mặt.
+
+Quy trình (khi có đủ 468 điểm mốc ở cả hai ảnh):
+  1. Biến dạng khuôn mặt nguồn theo lưới tam giác của khuôn mặt đích (piecewise affine).
+  2. Tạo mặt nạ từ bao lồi khuôn mặt đích, rồi tinh chỉnh bằng phân vùng cơ thể:
+       - chỉ lấy vùng da của ảnh nguồn (bỏ tóc/vật che của ảnh nguồn),
+       - giữ lại tóc / phụ kiện của ảnh đích đang che mép khuôn mặt.
+  3. Khớp màu da theo thống kê LAB với da mặt + da cổ của ảnh đích.
+  4. Hòa trộn Poisson (seamlessClone) kết hợp alpha mềm.
+Nếu thiếu điểm mốc, dùng chế độ cơ bản: vùng oval + mặt nạ màu da.
+Mọi pixel ngoài mặt nạ giữ nguyên từ ảnh đích để bảo toàn bố cục.
+"""
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+import cv2
+import numpy as np
+
+from .config import SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_HAIR, SEG_OTHERS
+from .detection import FaceInfo
+
+
+class ComposeError(ValueError):
+    """Lỗi có thể hiển thị cho người dùng."""
+
+
+@dataclass
+class ComposeParams:
+    feather: int = 11            # độ mềm mép (px)
+    color_strength: float = 0.85  # 0..1: mức khớp màu da
+    poisson_mix: float = 0.7      # 0..1: tỉ lệ Poisson so với alpha
+    keep_occluders: bool = True   # giữ tóc/phụ kiện của ảnh đích che mép mặt
+    use_src_skin: bool = True     # chỉ lấy vùng da của ảnh nguồn
+
+
+@dataclass
+class ComposeResult:
+    image: np.ndarray             # RGB uint8, cùng kích thước ảnh đích
+    mask: np.ndarray              # mặt nạ mềm uint8 0..255 (không gian ảnh đích)
+    method: str = ""
+    notes: List[str] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------- tiện ích mặt nạ
+
+def _kernel(px: float):
+    k = max(1, int(round(px)))
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
+
+
+def _fill_holes(mask: np.ndarray) -> np.ndarray:
+    m = (mask > 0).astype(np.uint8)
+    res = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours = res[-2]
+    out = np.zeros_like(m)
+    if contours:
+        cv2.drawContours(out, contours, -1, 1, thickness=cv2.FILLED)
+    return out.astype(bool)
+
+
+def _largest_component(mask: np.ndarray) -> np.ndarray:
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+    if n <= 1:
+        return mask
+    idx = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    return labels == idx
+
+
+def _clean(mask: np.ndarray, open_px: float) -> np.ndarray:
+    m = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, _kernel(open_px)) > 0
+    return _largest_component(m)
+
+
+def _isin(labels: np.ndarray, classes) -> np.ndarray:
+    return np.isin(labels, list(classes))
+
+
+# ---------------------------------------------------------------- biến dạng theo lưới tam giác
+
+def _clip_pts(pts: np.ndarray, w: int, h: int) -> np.ndarray:
+    out = pts.astype(np.float32).copy()
+    out[:, 0] = np.clip(out[:, 0], 1.0, w - 2.0)
+    out[:, 1] = np.clip(out[:, 1], 1.0, h - 2.0)
+    return out
+
+
+def _triangulate(pts: np.ndarray, w: int, h: int):
+    """Delaunay trên các điểm (đã nằm trong ảnh). Trả về danh sách bộ ba chỉ số."""
+    work = pts.astype(np.float32).copy()
+    keyed, seen = {}, set()
+    for i in range(len(work)):
+        key = (round(float(work[i, 0]), 3), round(float(work[i, 1]), 3))
+        while key in seen:  # điểm trùng (do bị kẹp vào biên) -> lệch rất nhỏ
+            work[i, 0] += 0.01
+            key = (round(float(work[i, 0]), 3), round(float(work[i, 1]), 3))
+        seen.add(key)
+        keyed[key] = i
+    sub = cv2.Subdiv2D((0, 0, w, h))
+    for x, y in work:
+        sub.insert((float(x), float(y)))
+    tris = []
+    for t in sub.getTriangleList():
+        idx = []
+        for k in range(3):
+            key = (round(float(t[2 * k]), 3), round(float(t[2 * k + 1]), 3))
+            if key not in keyed:
+                break
+            idx.append(keyed[key])
+        if len(idx) == 3 and len(set(idx)) == 3:
+            tris.append(tuple(idx))
+    return tris
+
+
+def warp_by_landmarks(src: np.ndarray, src_pts: np.ndarray, dst_pts: np.ndarray, out_hw):
+    """Biến dạng ảnh nguồn (H,W,C) sao cho các điểm mốc trùng điểm mốc đích. Trả về (ảnh, độ phủ)."""
+    out_h, out_w = out_hw
+    sh, sw = src.shape[:2]
+    channels = src.shape[2] if src.ndim == 3 else 1
+    out = np.zeros((out_h, out_w, channels), np.uint8)
+    cover = np.zeros((out_h, out_w), bool)
+    sp = _clip_pts(src_pts, sw, sh)
+    dp = _clip_pts(dst_pts, out_w, out_h)
+    for i, j, k in _triangulate(dp, out_w, out_h):
+        t1, t2 = sp[[i, j, k]], dp[[i, j, k]]
+        x1, y1, w1, h1 = cv2.boundingRect(t1.reshape(-1, 1, 2))
+        x2, y2, w2, h2 = cv2.boundingRect(t2.reshape(-1, 1, 2))
+        w1, h1 = min(w1, sw - x1), min(h1, sh - y1)
+        w2, h2 = min(w2, out_w - x2), min(h2, out_h - y2)
+        if min(w1, h1, w2, h2) < 1:
+            continue
+        r1 = (t1 - np.float32([x1, y1])).astype(np.float32)
+        r2 = (t2 - np.float32([x2, y2])).astype(np.float32)
+        M = cv2.getAffineTransform(r1, r2)
+        patch = cv2.warpAffine(src[y1:y1 + h1, x1:x1 + w1], M, (w2, h2),
+                               flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+        if patch.ndim == 2:
+            patch = patch[:, :, None]
+        tri = np.zeros((h2, w2), np.uint8)
+        cv2.fillConvexPoly(tri, np.round(r2).astype(np.int32), 255)
+        sel = tri > 0
+        out[y2:y2 + h2, x2:x2 + w2][sel] = patch[sel]
+        cover[y2:y2 + h2, x2:x2 + w2][sel] = True
+    return out, cover
+
+
+# ---------------------------------------------------------------- màu sắc & hòa trộn
+
+def _robust_stats(p: np.ndarray):
+    lo, hi = np.percentile(p, (5, 95), axis=0)
+    keep = np.all((p >= lo) & (p <= hi), axis=1)
+    q = p[keep] if keep.sum() >= 50 else p
+    return q.mean(axis=0), q.std(axis=0) + 1e-3
+
+
+def color_transfer(warped_rgb: np.ndarray, mask: np.ndarray, ref_rgb_pixels: np.ndarray, strength: float):
+    """Khớp thống kê màu LAB của vùng ghép với pixel tham chiếu (da mặt + cổ ảnh đích)."""
+    if strength <= 0 or mask.sum() < 50 or len(ref_rgb_pixels) < 50:
+        return warped_rgb
+    lab = cv2.cvtColor(warped_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    ref = cv2.cvtColor(ref_rgb_pixels.reshape(-1, 1, 3).astype(np.uint8), cv2.COLOR_RGB2LAB)
+    ref = ref.reshape(-1, 3).astype(np.float32)
+    mu_s, sd_s = _robust_stats(lab[mask])
+    mu_t, sd_t = _robust_stats(ref)
+    ratio = np.clip(sd_t / sd_s, 0.6, 1.5)
+    matched = (lab - mu_s) * ratio + mu_t
+    out = strength * matched + (1.0 - strength) * lab
+    return cv2.cvtColor(np.clip(out, 0, 255).astype(np.uint8), cv2.COLOR_LAB2RGB)
+
+
+def poisson_blend(src_rgb: np.ndarray, dst_rgb: np.ndarray, mask_u8: np.ndarray) -> np.ndarray:
+    """seamlessClone có đệm viền để không lỗi khi mặt nạ sát mép ảnh."""
+    pad = 24
+    s = cv2.copyMakeBorder(src_rgb, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+    d = cv2.copyMakeBorder(dst_rgb, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+    m = cv2.copyMakeBorder(mask_u8, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
+    x, y, w, h = cv2.boundingRect(m)
+    if w < 4 or h < 4:
+        raise ComposeError("Vùng ghép quá nhỏ.")
+    center = (x + w // 2, y + h // 2)
+    out = cv2.seamlessClone(s, d, m, center, cv2.NORMAL_CLONE)
+    return out[pad:-pad, pad:-pad]
+
+
+def _reference_pixels(dst, dst_seg, mask, box) -> np.ndarray:
+    """Pixel da của ảnh đích để lấy màu chuẩn: da mặt + da cổ gần khuôn mặt."""
+    h, w = dst.shape[:2]
+    if dst_seg is not None:
+        x, y, bw, bh = box
+        region = np.zeros((h, w), bool)
+        region[max(0, y - bh // 4):min(h, y + int(bh * 1.8)), max(0, x - bw // 2):min(w, x + int(bw * 1.5))] = True
+        sel = region & _isin(dst_seg, (SEG_FACE_SKIN, SEG_BODY_SKIN))
+        if sel.sum() >= 300:
+            return dst[sel]
+    return dst[mask]
+
+
+def _finish(warped, mask, dst, dst_seg, box, params: ComposeParams, notes: List[str]):
+    H, W = dst.shape[:2]
+    mask = _clean(mask, max(1, params.feather // 5))
+    if mask.sum() < 400:
+        raise ComposeError("Vùng ghép quá nhỏ hoặc không xác định được. Hãy thử ảnh rõ mặt, chính diện hơn.")
+    ref = _reference_pixels(dst, dst_seg, mask, box)
+    matched = color_transfer(warped, mask, ref, float(params.color_strength))
+    if params.color_strength > 0:
+        notes.append("Đã khớp màu da theo da mặt + cổ của ảnh đích.")
+
+    f = max(1, int(params.feather))
+    k = f * 2 + 1
+    soft = cv2.GaussianBlur(mask.astype(np.float32), (k, k), f / 2.0)[..., None]
+    alpha_out = matched.astype(np.float32) * soft + dst.astype(np.float32) * (1.0 - soft)
+
+    mix = float(np.clip(params.poisson_mix, 0.0, 1.0))
+    out = alpha_out
+    if mix > 0:
+        core = cv2.erode(mask.astype(np.uint8), _kernel(max(1, f * 0.4))) * 255
+        try:
+            pois = poisson_blend(matched, dst, core).astype(np.float32)
+            out = mix * pois + (1.0 - mix) * alpha_out
+            notes.append("Hòa trộn Poisson để mép ghép liền mạch.")
+        except (cv2.error, ComposeError):
+            notes.append("Không hòa trộn Poisson được, đã dùng alpha mềm.")
+    return ComposeResult(np.clip(out, 0, 255).astype(np.uint8), (soft[..., 0] * 255).astype(np.uint8), notes=notes)
+
+
+# ---------------------------------------------------------------- hai chế độ ghép
+
+def _apply_occluders(mask, dst_seg, params, notes):
+    if not (params.keep_occluders and dst_seg is not None):
+        return mask
+    occ = _isin(dst_seg, (SEG_HAIR, SEG_OTHERS))
+    trimmed = _fill_holes(mask & ~occ)  # vật che ở trong mặt (lông mày, kính) bị lấp lại; chỉ giữ vật che chạm mép
+    removed = int(mask.sum() - trimmed.sum())
+    if trimmed.sum() >= 0.5 * mask.sum() and removed > 0:
+        notes.append("Giữ lại tóc / vật che của ảnh đích ở mép khuôn mặt.")
+        return trimmed
+    return mask
+
+
+def _compose_landmarks(src, dst, sf: FaceInfo, df: FaceInfo, src_seg, dst_seg, params):
+    H, W = dst.shape[:2]
+    notes = ["Ghép theo 468 điểm mốc (biến dạng lưới tam giác)."]
+    if src_seg is not None:
+        skin = (_isin(src_seg, (SEG_FACE_SKIN, SEG_BODY_SKIN)).astype(np.uint8)) * 255
+    else:
+        skin = np.full(src.shape[:2], 255, np.uint8)
+    warped4, cover = warp_by_landmarks(np.dstack([src, skin]), sf.landmarks, df.landmarks, (H, W))
+    warped = np.ascontiguousarray(warped4[..., :3])
+    mask = cover.copy()
+    if params.use_src_skin and src_seg is not None:
+        skin_w = warped4[..., 3] > 127
+        skin_w = cv2.morphologyEx(skin_w.astype(np.uint8), cv2.MORPH_CLOSE, _kernel(max(3, df.box[2] // 25))) > 0
+        sk_mask = _fill_holes(mask & skin_w)
+        if sk_mask.sum() >= 0.5 * mask.sum():
+            if sk_mask.sum() < mask.sum():
+                notes.append("Chỉ lấy vùng da của ảnh nguồn (bỏ tóc/vật che của ảnh nguồn).")
+            mask = sk_mask
+    mask = _apply_occluders(mask, dst_seg, params, notes)
+    return warped, mask, notes
+
+
+def _skin_mask_ycrcb(rgb: np.ndarray) -> np.ndarray:
+    ycrcb = cv2.cvtColor(rgb, cv2.COLOR_RGB2YCrCb)
+    m = cv2.inRange(ycrcb, (0, 133, 77), (255, 173, 127)) > 0
+    return cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_CLOSE, _kernel(max(3, rgb.shape[1] // 25))) > 0
+
+
+def _compose_basic(src, dst, sf: FaceInfo, df: FaceInfo, dst_seg, params):
+    H, W = dst.shape[:2]
+    notes = ["Chế độ cơ bản: vùng oval theo hộp khuôn mặt (không có điểm mốc)."]
+    sx, sy, sw, sh = sf.box
+    tx, ty, tw, th = df.box
+    ix, iy = int(sw * 0.08), int(sh * 0.08)
+    crop = src[max(0, sy + iy):min(src.shape[0], sy + sh - iy), max(0, sx + ix):min(src.shape[1], sx + sw - ix)]
+    if crop.size == 0:
+        raise ComposeError("Không cắt được vùng khuôn mặt từ ảnh nguồn.")
+    px, py = int(tw * 0.10), int(th * 0.13)
+    x1, y1 = max(0, tx - px), max(0, ty - py)
+    x2, y2 = min(W, tx + tw + px), min(H, ty + th + py)
+    rw, rh = x2 - x1, y2 - y1
+    if rw < 20 or rh < 20:
+        raise ComposeError("Khuôn mặt trong ảnh đích quá nhỏ.")
+    warped = dst.copy()
+    warped[y1:y2, x1:x2] = cv2.resize(crop, (rw, rh), interpolation=cv2.INTER_CUBIC)
+    oval = np.zeros((rh, rw), np.uint8)
+    cv2.ellipse(oval, (rw // 2, int(rh * 0.51)), (max(2, int(rw * 0.43)), max(2, int(rh * 0.47))), 0, 0, 360, 255, -1)
+    m = oval > 0
+    skin = _skin_mask_ycrcb(dst[y1:y2, x1:x2])
+    if (m & skin).sum() > 0.3 * m.sum():
+        m = _fill_holes(m & skin)
+        notes.append("Giới hạn vùng ghép theo màu da của ảnh đích.")
+    mask = np.zeros((H, W), bool)
+    mask[y1:y2, x1:x2] = m
+    mask = _apply_occluders(mask, dst_seg, params, notes)
+    return warped, mask, notes
+
+
+def compose(src_rgb, dst_rgb, src_face: FaceInfo, dst_face: FaceInfo,
+            src_seg: Optional[np.ndarray] = None, dst_seg: Optional[np.ndarray] = None,
+            params: Optional[ComposeParams] = None) -> ComposeResult:
+    """Ghép khuôn mặt `src_face` (ảnh nguồn) vào vị trí `dst_face` (ảnh đích)."""
+    params = params or ComposeParams()
+    if src_rgb.dtype != np.uint8 or dst_rgb.dtype != np.uint8:
+        raise ComposeError("Ảnh phải ở dạng 8-bit RGB.")
+    if src_seg is not None and src_seg.shape != src_rgb.shape[:2]:
+        src_seg = None
+    if dst_seg is not None and dst_seg.shape != dst_rgb.shape[:2]:
+        dst_seg = None
+    use_landmarks = src_face.landmarks is not None and dst_face.landmarks is not None
+    if use_landmarks:
+        warped, mask, notes = _compose_landmarks(src_rgb, dst_rgb, src_face, dst_face, src_seg, dst_seg, params)
+        method = "landmarks"
+    else:
+        warped, mask, notes = _compose_basic(src_rgb, dst_rgb, src_face, dst_face, dst_seg, params)
+        method = "basic"
+    result = _finish(warped, mask, dst_rgb, dst_seg, dst_face.box, params, notes)
+    result.method = method
+    return result
+      """Hằng số và cấu hình dùng chung."""
+import os
+from pathlib import Path
+
+APP_NAME = "Face Composer"
+WATERMARK_TEXT = "AI-EDITED"
+
+ROOT = Path(__file__).resolve().parent.parent
+MODEL_DIR = Path(os.getenv("FC_MODEL_DIR", str(ROOT / "models")))
+DOWNLOAD_TIMEOUT = int(os.getenv("FC_DOWNLOAD_TIMEOUT", "60"))
+RETRY_AFTER_SECONDS = 300  # sau khi tải model thất bại, chờ bao lâu mới thử lại
+
+# Model của Google MediaPipe (tải tự động ở lần chạy đầu tiên, hoặc chạy scripts/download_models.py)
+MODELS = {
+    "face_landmarker": {
+        "file": "face_landmarker.task",
+        "url": "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+        "min_bytes": 1_000_000,
+        "title": "Face Landmarker (468 điểm mốc khuôn mặt)",
+    },
+    "segmenter": {
+        "file": "selfie_multiclass_256x256.tflite",
+        "url": "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite",
+        "min_bytes": 1_000_000,
+        "title": "Selfie Multiclass Segmenter (tóc, da, quần áo, nền...)",
+    },
+}
+
+# Giới hạn ảnh
+MAX_PIXELS = 40_000_000   # từ chối ảnh lớn hơn 40 megapixel
+MAX_SIDE = 2048           # thu nhỏ cạnh dài về mức này để xử lý nhanh
+MIN_FACE_PX = 48          # bỏ qua khuôn mặt nhỏ hơn mức này
+MAX_FACES = 8
+
+# Nhãn phân vùng của model selfie_multiclass_256x256
+SEG_BACKGROUND, SEG_HAIR, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES, SEG_OTHERS = range(6)
+SEG_NAMES = {
+    SEG_BACKGROUND: "Nền / bối cảnh",
+    SEG_HAIR: "Tóc",
+    SEG_BODY_SKIN: "Da cơ thể (cổ, tay...)",
+    SEG_FACE_SKIN: "Da mặt",
+    SEG_CLOTHES: "Quần áo",
+    SEG_OTHERS: "Phụ kiện / vật che",
+}
+SEG_COLORS = {  # RGB
+    SEG_BACKGROUND: (144, 164, 174),
+    SEG_HAIR: (141, 110, 99),
+    SEG_BODY_SKIN: (255, 183, 77),
+    SEG_FACE_SKIN: (255, 112, 67),
+    SEG_CLOTHES: (66, 165, 245),
+    SEG_OTHERS: (171, 71, 188),
+}
+      
+"""Phát hiện khuôn mặt: MediaPipe Face Landmarker (468 điểm mốc), dự phòng OpenCV Haar."""
+import importlib.util
+import threading
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+import cv2
+import numpy as np
+
+from .config import MAX_FACES, MIN_FACE_PX
+from .models import ensure_model
+
+_LOCK = threading.Lock()
+_LANDMARKER = None
+N_LANDMARKS = 468
+
+
+@dataclass
+class FaceInfo:
+    box: tuple                              # (x, y, w, h) theo pixel
+    landmarks: Optional[np.ndarray] = None  # (468, 2) float32 hoặc None
+    source: str = "haar"                    # "mediapipe" | "haar"
+
+    @property
+    def area(self) -> int:
+        return int(self.box[2] * self.box[3])
+
+
+@dataclass
+class DetectionResult:
+    faces: List[FaceInfo] = field(default_factory=list)
+    engine: str = "none"                    # "mediapipe" | "haar" | "none"
+    notes: List[str] = field(default_factory=list)
+
+
+def mediapipe_available() -> bool:
+    return importlib.util.find_spec("mediapipe") is not None
+
+
+def _get_landmarker():
+    global _LANDMARKER
+    with _LOCK:
+        if _LANDMARKER is not None:
+            return _LANDMARKER, None
+        if not mediapipe_available():
+            return None, "Chưa cài thư viện mediapipe."
+        path, err = ensure_model("face_landmarker")
+        if path is None:
+            return None, f"Không tải được model khuôn mặt ({err})."
+        try:
+            from mediapipe.tasks import python as mp_python
+            from mediapipe.tasks.python import vision
+            options = vision.FaceLandmarkerOptions(
+                base_options=mp_python.BaseOptions(model_asset_path=str(path)),
+                running_mode=vision.RunningMode.IMAGE,
+                num_faces=MAX_FACES,
+                min_face_detection_confidence=0.4,
+                min_face_presence_confidence=0.4,
+            )
+            _LANDMARKER = vision.FaceLandmarker.create_from_options(options)
+            return _LANDMARKER, None
+        except Exception as exc:
+            return None, f"Không khởi tạo được Face Landmarker: {exc}"
+
+
+def _detect_mediapipe(img_rgb: np.ndarray):
+    landmarker, err = _get_landmarker()
+    if landmarker is None:
+        return [], err
+    import mediapipe as mp
+    h, w = img_rgb.shape[:2]
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(img_rgb))
+    with _LOCK:
+        result = landmarker.detect(mp_image)
+    faces = []
+    for lms in result.face_landmarks:
+        pts = np.array([[p.x * w, p.y * h] for p in lms[:N_LANDMARKS]], dtype=np.float32)
+        if len(pts) < N_LANDMARKS:
+            continue
+        x0, y0 = pts.min(axis=0)
+        x1, y1 = pts.max(axis=0)
+        x0, y0 = max(0, int(x0)), max(0, int(y0))
+        x1, y1 = min(w, int(x1)), min(h, int(y1))
+        if min(x1 - x0, y1 - y0) < MIN_FACE_PX:
+            continue
+        faces.append(FaceInfo((x0, y0, x1 - x0, y1 - y0), pts, "mediapipe"))
+    return faces, None
+
+
+def _detect_haar(img_rgb: np.ndarray):
+    try:
+        cascade_dir = getattr(getattr(cv2, "data", None), "haarcascades", None)
+        if not cascade_dir:
+            return [], "OpenCV không có bộ dữ liệu Haar."
+        detector = cv2.CascadeClassifier(cascade_dir + "haarcascade_frontalface_default.xml")
+        if detector.empty():
+            return [], "Không nạp được bộ dữ liệu Haar của OpenCV."
+        gray = cv2.equalizeHist(cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY))
+        min_side = max(MIN_FACE_PX, min(gray.shape[:2]) // 12)
+        boxes = detector.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(min_side, min_side))
+        return [FaceInfo(tuple(int(v) for v in b), None, "haar") for b in boxes], None
+    except Exception as exc:
+        return [], f"Haar lỗi: {exc}"
+
+
+def detect_faces(img_rgb: np.ndarray) -> DetectionResult:
+    notes: List[str] = []
+    faces, err = _detect_mediapipe(img_rgb)
+    if err:
+        notes.append(err)
+    engine = "mediapipe" if faces else "none"
+    if not faces:
+        haar, herr = _detect_haar(img_rgb)
+        if herr:
+            notes.append(herr)
+        if haar:
+            faces, engine = haar, "haar"
+            notes.append("Đang dùng chế độ cơ bản (hộp khuôn mặt, không có điểm mốc).")
+    faces.sort(key=lambda f: f.area, reverse=True)
+    return DetectionResult(faces=faces[:MAX_FACES], engine=engine, notes=notes)
+
+      """Đọc và chuẩn hoá ảnh tải lên."""
+import hashlib
+import io
+
+import numpy as np
+from PIL import Image, ImageOps
+
+from .config import MAX_PIXELS, MAX_SIDE
+
+
+class ImageError(ValueError):
+    """Lỗi ảnh đầu vào có thể hiển thị trực tiếp cho người dùng."""
+
+
+def file_hash(data: bytes) -> str:
+    return hashlib.sha1(data).hexdigest()
+
+
+def decode_image(data: bytes) -> Image.Image:
+    """Giải mã ảnh, xoay theo EXIF, bỏ kênh alpha, từ chối ảnh quá lớn."""
+    try:
+        probe = Image.open(io.BytesIO(data))
+        width, height = probe.size
+    except Exception as exc:
+        raise ImageError("Không đọc được tệp ảnh. Hãy dùng JPG, PNG hoặc WEBP hợp lệ.") from exc
+    if width * height > MAX_PIXELS:
+        raise ImageError(f"Ảnh quá lớn ({width}×{height}). Vui lòng thu nhỏ xuống dưới {MAX_PIXELS // 1_000_000} megapixel.")
+    try:
+        img = Image.open(io.BytesIO(data))
+        img = ImageOps.exif_transpose(img)
+        if img.mode in ("RGBA", "LA", "P"):
+            rgba = img.convert("RGBA")
+            background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            background.alpha_composite(rgba)
+            return background.convert("RGB")
+        return img.convert("RGB")
+    except Exception as exc:
+        raise ImageError("Không xử lý được ảnh này.") from exc
+
+
+def limit_side(img: Image.Image, max_side: int = MAX_SIDE):
+    """Thu nhỏ nếu cạnh dài vượt max_side. Trả về (ảnh, tỉ lệ đã thu nhỏ)."""
+    longest = max(img.size)
+    if longest <= max_side:
+        return img, 1.0
+    scale = max_side / longest
+    new_size = (max(1, round(img.width * scale)), max(1, round(img.height * scale)))
+    return img.resize(new_size, Image.LANCZOS), scale
+
+
+def to_array(img: Image.Image) -> np.ndarray:
+    return np.ascontiguousarray(np.array(img.convert("RGB"), dtype=np.uint8))
+      
+"""Tải và quản lý file model MediaPipe."""
+import time
+from pathlib import Path
+from typing import Optional, Tuple
+
+import requests
+
+from .config import DOWNLOAD_TIMEOUT, MODEL_DIR, MODELS, RETRY_AFTER_SECONDS
+
+_FAILED: dict = {}  # key -> (thời điểm lỗi, thông báo)
+
+
+def model_path(key: str) -> Path:
+    return MODEL_DIR / MODELS[key]["file"]
+
+
+def model_ready(key: str) -> bool:
+    p = model_path(key)
+    return p.exists() and p.stat().st_size >= MODELS[key]["min_bytes"]
+
+
+def ensure_model(key: str) -> Tuple[Optional[Path], Optional[str]]:
+    """Trả về (đường dẫn, None) nếu có model; (None, lỗi) nếu không tải được."""
+    if model_ready(key):
+        return model_path(key), None
+    failed = _FAILED.get(key)
+    if failed and time.time() - failed[0] < RETRY_AFTER_SECONDS:
+        return None, failed[1]
+    spec = MODELS[key]
+    target = model_path(key)
+    tmp = target.with_suffix(target.suffix + ".part")
+    try:
+        MODEL_DIR.mkdir(parents=True, exist_ok=True)
+        with requests.get(spec["url"], stream=True, timeout=DOWNLOAD_TIMEOUT) as r:
+            r.raise_for_status()
+            with open(tmp, "wb") as f:
+                for chunk in r.iter_content(1 << 16):
+                    f.write(chunk)
+        if tmp.stat().st_size < spec["min_bytes"]:
+            raise IOError("Tệp tải về không đầy đủ.")
+        tmp.replace(target)
+        _FAILED.pop(key, None)
+        return target, None
+    except Exception as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        msg = f"{type(exc).__name__}: {exc}"
+        _FAILED[key] = (time.time(), msg)
+        return None, msg
+
+
+def model_status() -> dict:
+    out = {}
+    for key, spec in MODELS.items():
+        p = model_path(key)
+        out[key] = {"title": spec["title"], "ready": model_ready(key), "path": str(p),
+                    "size_mb": round(p.stat().st_size / 1e6, 1) if p.exists() else 0.0}
+    return out
+
+"""Biện pháp an toàn: nhãn AI-EDITED bắt buộc, siêu dữ liệu PNG, văn bản đồng ý."""
+import io
+from datetime import datetime, timezone
+
+from PIL import Image, ImageDraw, ImageFont
+from PIL.PngImagePlugin import PngInfo
+
+from .config import APP_NAME, WATERMARK_TEXT
+
+CONSENT_RIGHTS = ("Tôi là chủ sở hữu hoặc đã được phép sử dụng cả hai ảnh, và những người xuất hiện trong ảnh "
+                  "đã đồng ý rõ ràng cho việc chỉnh sửa này.")
+CONSENT_LABEL = ("Tôi hiểu ảnh kết quả luôn bị gắn nhãn “AI-EDITED” và tôi sẽ không dùng nó để mạo danh, "
+                 "đánh lừa, quấy rối hoặc tạo nội dung nhạy cảm.")
+
+
+def _font(size: int):
+    for name in ("DejaVuSans-Bold.ttf", "Arial Bold.ttf", "arial.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def add_watermark(img: Image.Image) -> Image.Image:
+    """Gắn nhãn AI-EDITED vào góc dưới bên phải (luôn bật, không có tuỳ chọn tắt)."""
+    out = img.convert("RGB").copy()
+    draw = ImageDraw.Draw(out, "RGBA")
+    font = _font(max(18, out.width // 35))
+    box = draw.textbbox((0, 0), WATERMARK_TEXT, font=font)
+    tw, th = box[2] - box[0], box[3] - box[1]
+    margin = max(12, out.width // 60)
+    x, y = out.width - tw - margin, out.height - th - margin
+    draw.rounded_rectangle((x - 10, y - 7, x + tw + 10, y + th + 7), radius=8, fill=(20, 25, 40, 170))
+    draw.text((x, y - box[1]), WATERMARK_TEXT, fill=(255, 255, 255, 240), font=font)
+    return out
+
+
+def png_bytes_with_metadata(img: Image.Image) -> bytes:
+    """Xuất PNG kèm siêu dữ liệu nêu rõ ảnh đã được chỉnh sửa bằng AI."""
+    info = PngInfo()
+    info.add_text("Software", APP_NAME)
+    info.add_text("Comment", f"{WATERMARK_TEXT}: ảnh ghép khuôn mặt, tạo bằng {APP_NAME} khi người dùng xác nhận đã có sự đồng ý.")
+    info.add_text("CreationTime", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", pnginfo=info)
+    return buf.getvalue()
+"""Phân vùng cơ thể / bối cảnh bằng MediaPipe Selfie Multiclass Segmenter."""
+import threading
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+import cv2
+import numpy as np
+
+from .config import SEG_BACKGROUND
+from .detection import mediapipe_available
+from .models import ensure_model
+
+_LOCK = threading.Lock()
+_SEGMENTER = None
+
+
+@dataclass
+class SegResult:
+    labels: Optional[np.ndarray] = None   # (H, W) uint8, giá trị 0..5
+    notes: List[str] = field(default_factory=list)
+
+
+def _get_segmenter():
+    global _SEGMENTER
+    with _LOCK:
+        if _SEGMENTER is not None:
+            return _SEGMENTER, None
+        if not mediapipe_available():
+            return None, "Chưa cài thư viện mediapipe."
+        path, err = ensure_model("segmenter")
+        if path is None:
+            return None, f"Không tải được model phân vùng ({err})."
+        try:
+            from mediapipe.tasks import python as mp_python
+            from mediapipe.tasks.python import vision
+            options = vision.ImageSegmenterOptions(
+                base_options=mp_python.BaseOptions(model_asset_path=str(path)),
+                running_mode=vision.RunningMode.IMAGE,
+                output_category_mask=True,
+                output_confidence_masks=False,
+            )
+            _SEGMENTER = vision.ImageSegmenter.create_from_options(options)
+            return _SEGMENTER, None
+        except Exception as exc:
+            return None, f"Không khởi tạo được bộ phân vùng: {exc}"
+
+
+def segment_people(img_rgb: np.ndarray) -> SegResult:
+    segmenter, err = _get_segmenter()
+    if segmenter is None:
+        return SegResult(None, [err or "Không có bộ phân vùng."])
+    try:
+        import mediapipe as mp
+        h, w = img_rgb.shape[:2]
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(img_rgb))
+        with _LOCK:
+            result = segmenter.segment(mp_image)
+        labels = np.array(result.category_mask.numpy_view()).squeeze().astype(np.uint8)
+        if labels.shape != (h, w):
+            labels = cv2.resize(labels, (w, h), interpolation=cv2.INTER_NEAREST)
+        return SegResult(np.ascontiguousarray(labels), [])
+    except Exception as exc:
+        return SegResult(None, [f"Phân vùng thất bại: {exc}"])
+
+
+def class_percentages(labels: np.ndarray) -> dict:
+    total = labels.size or 1
+    return {int(c): float((labels == c).sum()) * 100.0 / total for c in np.unique(labels)}
+
+
+def has_person(labels: Optional[np.ndarray]) -> bool:
+    return labels is not None and bool((labels != SEG_BACKGROUND).any())
+  
+"""Vẽ minh hoạ: hộp khuôn mặt, điểm mốc, phân vùng, mặt nạ."""
+from typing import List, Optional
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from .config import SEG_COLORS, SEG_NAMES
+from .detection import FaceInfo
+from .segmentation import class_percentages
+
+
+def _font(size: int):
+    for name in ("DejaVuSans-Bold.ttf", "Arial Bold.ttf", "arial.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def draw_faces(img_rgb: np.ndarray, faces: List[FaceInfo], selected: Optional[int] = None) -> Image.Image:
+    pil = Image.fromarray(img_rgb).copy()
+    d = ImageDraw.Draw(pil)
+    lw = max(3, pil.width // 300)
+    font = _font(max(14, pil.width // 45))
+    for i, f in enumerate(faces):
+        x, y, w, h = f.box
+        color = "#12b886" if i == selected else "#ff922b"
+        d.rectangle((x, y, x + w, y + h), outline=color, width=lw)
+        label = str(i + 1)
+        tw = d.textlength(label, font=font)
+        d.rectangle((x, max(0, y - font.size - 8), x + tw + 14, max(font.size + 8, y)), fill=color)
+        d.text((x + 7, max(0, y - font.size - 6)), label, fill="white", font=font)
+    return pil
+
+
+def draw_landmarks(img_rgb: np.ndarray, faces: List[FaceInfo]) -> Image.Image:
+    out = img_rgb.copy()
+    r = max(1, img_rgb.shape[1] // 700)
+    for f in faces:
+        if f.landmarks is None:
+            x, y, w, h = f.box
+            cv2.rectangle(out, (x, y), (x + w, y + h), (255, 146, 43), max(2, r + 1))
+            continue
+        for px, py in f.landmarks:
+            cv2.circle(out, (int(px), int(py)), r, (18, 184, 134), -1, cv2.LINE_AA)
+    return Image.fromarray(out)
+
+
+def seg_overlay(img_rgb: np.ndarray, labels: np.ndarray, alpha: float = 0.55) -> Image.Image:
+    palette = np.zeros((6, 3), np.uint8)
+    for k, c in SEG_COLORS.items():
+        palette[k] = c
+    colored = palette[np.clip(labels, 0, 5)]
+    out = (img_rgb.astype(np.float32) * (1 - alpha) + colored.astype(np.float32) * alpha)
+    return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
+
+
+def seg_table(labels: np.ndarray):
+    perc = class_percentages(labels)
+    return [{"Vùng": SEG_NAMES.get(k, str(k)), "Tỉ lệ ảnh (%)": round(v, 1)} for k, v in sorted(perc.items())]
+
+
+def mask_overlay(img_rgb: np.ndarray, soft_mask: np.ndarray) -> Image.Image:
+    tint = np.zeros_like(img_rgb)
+    tint[:] = (255, 64, 129)
+    a = (soft_mask.astype(np.float32) / 255.0)[..., None] * 0.55
+    out = img_rgb.astype(np.float32) * (1 - a) + tint.astype(np.float32) * a
+    return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
+
+
+def face_crop(img_rgb: np.ndarray, box, pad: float = 0.25, size: int = 220) -> Image.Image:
+    h, w = img_rgb.shape[:2]
+    x, y, bw, bh = box
+    px, py = int(bw * pad), int(bh * pad)
+    crop = img_rgb[max(0, y - py):min(h, y + bh + py), max(0, x - px):min(w, x + bw + px)]
+    pil = Image.fromarray(crop)
+    pil.thumbnail((size, size))
+    return pil
+

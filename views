@@ -1,0 +1,270 @@
+"""Các trang của ứng dụng."""
+"""Trang xem chi tiết kết quả nhận diện: hộp mặt, điểm mốc, phân vùng cơ thể / bối cảnh."""
+import streamlit as st
+
+from core.visuals import draw_faces, draw_landmarks, seg_overlay, seg_table
+from ui import components as ui
+
+
+def _section(title: str, a):
+    st.subheader(title)
+    if a is None:
+        ui.empty_state("🖼️", "Chưa có ảnh. Hãy tải ảnh ở trang Studio.")
+        return
+    ui.analysis_chips(a)
+    c1, c2, c3 = st.columns(3)
+    c1.image(draw_faces(a["arr"], a["faces"]), caption="Khuôn mặt phát hiện")
+    c2.image(draw_landmarks(a["arr"], a["faces"]), caption="Điểm mốc khuôn mặt")
+    if a["seg"] is not None:
+        c3.image(seg_overlay(a["arr"], a["seg"]), caption="Phân vùng cơ thể & bối cảnh")
+        ui.legend()
+        st.dataframe(seg_table(a["seg"]), hide_index=True)
+    else:
+        c3.warning("Chưa có phân vùng (thiếu mediapipe hoặc model). Xem trang Hướng dẫn.")
+
+
+def render():
+    ui.hero("🧩 PHÂN TÍCH ẢNH", "Xem máy nhận diện khuôn mặt, tóc, da, quần áo và bối cảnh như thế nào")
+    with st.container(border=True):
+        _section("🧑 Ảnh 1 — nguồn", st.session_state.get("fc_src"))
+    with st.container(border=True):
+        _section("🌄 Ảnh 2 — đích", st.session_state.get("fc_dst"))
+      
+"""Hướng dẫn, quy tắc sử dụng, trạng thái model."""
+import streamlit as st
+
+from core.models import ensure_model, model_status
+from core.config import MODELS
+from ui import components as ui
+
+
+def render():
+    ui.hero("📘 HƯỚNG DẪN & QUY TẮC", "Mẹo để có ảnh đẹp · giới hạn kỹ thuật · sử dụng có trách nhiệm")
+    with st.container(border=True):
+        st.subheader("🎯 Mẹo để ghép đẹp")
+        st.markdown(
+            "- Hai khuôn mặt nên có **góc nhìn tương tự** (cùng chính diện hoặc cùng hơi nghiêng).\n"
+            "- Ánh sáng ảnh 1 càng giống ảnh 2 càng tự nhiên; mặt không bị che bởi tóc, kính, tay.\n"
+            "- Ảnh 2 có nhiều người: chọn đúng khuôn mặt cần thay ở bước 3.\n"
+            "- Cổ/viền mặt lộ da: tăng **Mức khớp màu da**; thấy viền cứng: tăng **Độ mềm mép**.\n"
+            "- Muốn giữ chi tiết da: chọn phong cách *Giữ chi tiết da* hoặc giảm Poisson.")
+    with st.container(border=True):
+        st.subheader("⚠️ Giới hạn")
+        st.markdown(
+            "- Đây là ghép dựa trên điểm mốc, **không phải** tạo lại biểu cảm hay góc quay. Mặt nghiêng mạnh, che nhiều, "
+            "ánh sáng khác biệt lớn sẽ cho kết quả kém tự nhiên.\n"
+            "- Biểu cảm và hình dạng miệng/mắt theo khuôn mặt đích bị biến dạng cho khớp; có thể thấy hơi lệch.\n"
+            "- Ảnh lớn được thu nhỏ cạnh dài về 2048 px để xử lý nhanh.")
+    with st.container(border=True):
+        st.subheader("🔒 Quy tắc sử dụng")
+        st.markdown(
+            "- Chỉ dùng ảnh của chính bạn hoặc ảnh của người **đã đồng ý rõ ràng**.\n"
+            "- Không dùng để mạo danh, lừa đảo, quấy rối, bôi nhọ hoặc tạo nội dung nhạy cảm; không dùng với ảnh trẻ em khi chưa có sự đồng ý của người giám hộ.\n"
+            "- Ảnh kết quả luôn có nhãn **AI-EDITED** và siêu dữ liệu PNG nêu rõ đã chỉnh sửa bằng AI. Ứng dụng không có tuỳ chọn tắt nhãn này.\n"
+            "- Ảnh tải lên chỉ xử lý trong bộ nhớ của phiên làm việc, không ghi ra đĩa. Nếu triển khai công khai, hãy bổ sung chính sách quyền riêng tư.")
+    with st.container(border=True):
+        st.subheader("🧠 Model MediaPipe")
+        status = model_status()
+        for key, info in status.items():
+            st.markdown(f"- {'✅' if info['ready'] else '⬜'} **{info['title']}** — "
+                        f"{'đã có (' + str(info['size_mb']) + ' MB)' if info['ready'] else 'chưa tải'}")
+        if st.button("⬇️ Tải model ngay"):
+            for key in MODELS:
+                with st.spinner(f"Đang tải {MODELS[key]['title']}..."):
+                    path, err = ensure_model(key)
+                if err:
+                    st.error(f"{MODELS[key]['title']}: {err}")
+                else:
+                    st.success(f"Đã có: {path.name}")
+            st.rerun()
+        st.caption("Model tải từ storage.googleapis.com. Nếu máy chủ không có Internet, hãy chạy "
+                   "scripts/download_models.py ở nơi có mạng rồi chép thư mục models/ vào.")
+                  
+"""Trang chính: tải 2 ảnh → chọn khuôn mặt → ghép → tải ảnh 3."""
+import numpy as np
+import streamlit as st
+from PIL import Image
+
+from core.compositor import ComposeError, ComposeParams, compose
+from core.detection import detect_faces
+from core.imaging import ImageError, decode_image, file_hash, limit_side, to_array
+from core.safety import CONSENT_LABEL, CONSENT_RIGHTS, add_watermark, png_bytes_with_metadata
+from core.segmentation import segment_people
+from core.visuals import draw_faces, face_crop, mask_overlay
+from ui import components as ui
+
+PRESETS = {
+    "🌿 Tự nhiên (khuyên dùng)": dict(feather=11, color=85, poisson=70),
+    "🔍 Giữ chi tiết da": dict(feather=9, color=60, poisson=35),
+    "🎨 Hòa màu mạnh": dict(feather=15, color=100, poisson=100),
+}
+TYPES = ["jpg", "jpeg", "png", "webp"]
+
+
+# ------------------------------------------------------------------ phân tích ảnh tải lên
+
+def _analyze(data: bytes) -> dict:
+    pil = decode_image(data)
+    orig_size = pil.size
+    pil, scale = limit_side(pil)
+    arr = to_array(pil)
+    det = detect_faces(arr)
+    seg = segment_people(arr)
+    return {"hash": file_hash(data), "pil": pil, "arr": arr, "faces": det.faces, "engine": det.engine,
+            "seg": seg.labels, "notes": det.notes + seg.notes, "scale": scale, "orig_size": orig_size}
+
+
+def _sync_slot(slot: str, uploaded):
+    key = f"fc_{slot}"
+    if uploaded is None:
+        if st.session_state.get(key) is not None:
+            st.session_state[key] = None
+            st.session_state.pop("fc_result", None)
+        return None
+    data = uploaded.getvalue()
+    digest = file_hash(data)
+    current = st.session_state.get(key)
+    if current is None or current["hash"] != digest:
+        try:
+            with st.spinner("🔍 Đang nhận diện khuôn mặt và phân vùng cơ thể / bối cảnh..."):
+                st.session_state[key] = _analyze(data)
+            st.session_state.pop("fc_result", None)
+        except ImageError as exc:
+            st.error(str(exc))
+            st.session_state[key] = None
+    return st.session_state.get(key)
+
+
+def _slot_summary(a):
+    if a is None:
+        return
+    st.image(a["pil"], caption=f"{a['orig_size'][0]} × {a['orig_size'][1]} px")
+    ui.analysis_chips(a)
+
+
+def _pick_face(slot: str, a: dict, label: str, hint: str):
+    faces = a["faces"]
+    if not faces:
+        st.warning("Chưa phát hiện được khuôn mặt. Hãy dùng ảnh rõ mặt, đủ sáng, nhìn gần chính diện.")
+        return None
+    if len(faces) > 1:
+        cols = st.columns(min(len(faces), 4))
+        for i, f in enumerate(faces):
+            with cols[i % len(cols)]:
+                st.image(face_crop(a["arr"], f.box), caption=f"Mặt {i + 1}")
+        idx = st.radio(label, range(len(faces)), format_func=lambda i: f"Mặt {i + 1}", horizontal=True,
+                       key=f"pick_{slot}_{a['hash'][:10]}")
+    else:
+        idx = 0
+    st.image(draw_faces(a["arr"], faces, idx), caption=hint)
+    return idx
+
+
+# ------------------------------------------------------------------ tạo ảnh
+
+def _generate(src, dst, si, di, params):
+    sf, df = src["faces"][si], dst["faces"][di]
+    with st.status("🎨 Đang ghép khuôn mặt...", expanded=True) as status:
+        try:
+            st.write("📐 Biến dạng khuôn mặt nguồn theo hình dạng khuôn mặt đích...")
+            res = compose(src["arr"], dst["arr"], sf, df, src["seg"], dst["seg"], params)
+            st.write("🏷️ Gắn nhãn AI-EDITED...")
+            final = add_watermark(Image.fromarray(res.image))
+            st.session_state["fc_result"] = {
+                "final": final, "mask": res.mask, "notes": res.notes, "method": res.method,
+                "src_hash": src["hash"], "dst_hash": dst["hash"],
+            }
+            status.update(label="✅ Hoàn tất", state="complete", expanded=False)
+            st.toast("Đã tạo xong ảnh 3!", icon="🎉")
+        except ComposeError as exc:
+            status.update(label="Không ghép được", state="error")
+            st.error(str(exc))
+        except Exception as exc:  # noqa: BLE001
+            status.update(label="Có lỗi khi xử lý", state="error")
+            st.error(f"Không thể ghép ảnh với cấu hình hiện tại. Chi tiết: {exc}")
+
+
+def _show_result(src, dst, si):
+    res = st.session_state.get("fc_result")
+    if not res or res["src_hash"] != src["hash"] or res["dst_hash"] != dst["hash"]:
+        return
+    ui.step(5, "Ảnh 3 — Kết quả", "Bố cục, bối cảnh và trang phục của ảnh 2 được giữ nguyên")
+    st.success("Chế độ: " + ("điểm mốc 468 + phân vùng" if res["method"] == "landmarks" else "cơ bản (oval)"))
+    tab1, tab2, tab3 = st.tabs(["✨ Ảnh kết quả", "↔️ So sánh trước / sau", "🧩 Vùng được ghép"])
+    with tab1:
+        st.image(res["final"], caption="Ảnh 3 · AI-EDITED")
+    with tab2:
+        mix = st.slider("Kéo để so sánh: ảnh gốc (0) ↔ ảnh kết quả (100)", 0, 100, 100, key="cmp_mix")
+        st.image(Image.blend(dst["pil"].convert("RGB"), res["final"], mix / 100.0))
+        a, b = st.columns(2)
+        a.image(face_crop(src["arr"], src["faces"][si].box, size=320), caption="Khuôn mặt từ ảnh 1")
+        b.image(dst["pil"], caption="Ảnh 2 gốc")
+    with tab3:
+        st.image(mask_overlay(np.array(dst["pil"]), res["mask"]), caption="Vùng màu hồng là phần được thay; ngoài vùng này giữ nguyên ảnh 2")
+    for note in res["notes"]:
+        st.caption("• " + note)
+    st.download_button("⬇️ Tải ảnh kết quả (PNG)", data=png_bytes_with_metadata(res["final"]),
+                       file_name="face_composer_result.png", mime="image/png", type="primary")
+
+
+# ------------------------------------------------------------------ trang
+
+def render():
+    ui.hero("✨ FACE COMPOSER", "Ghép khuôn mặt ảnh 1 vào ảnh 2 · giữ nguyên bố cục · nhận diện cơ thể & bối cảnh")
+
+    ui.step(1, "Cam kết sử dụng có trách nhiệm", "Bắt buộc trước khi tạo ảnh")
+    with st.container(border=True):
+        ok1 = st.checkbox(CONSENT_RIGHTS, key="consent_rights")
+        ok2 = st.checkbox(CONSENT_LABEL, key="consent_label")
+    consent = ok1 and ok2
+
+    ui.step(2, "Tải hai ảnh đầu vào", "Ảnh 1 cung cấp khuôn mặt · Ảnh 2 giữ bối cảnh, trang phục, bố cục")
+    col1, col2 = st.columns(2, gap="large")
+    with col1, st.container(border=True):
+        st.subheader("🧑 Ảnh 1 — Chân dung nguồn")
+        st.caption("Chân dung rõ mặt, đủ sáng, nhìn gần chính diện.")
+        src = _sync_slot("src", st.file_uploader("Tải ảnh 1", type=TYPES, key="up_src"))
+        _slot_summary(src)
+    with col2, st.container(border=True):
+        st.subheader("🌄 Ảnh 2 — Bối cảnh đích")
+        st.caption("Ảnh có bối cảnh và người cần thay mặt.")
+        dst = _sync_slot("dst", st.file_uploader("Tải ảnh 2", type=TYPES, key="up_dst"))
+        _slot_summary(dst)
+
+    if not (src and dst):
+        ui.empty_state("🖼️", "Tải đủ cả hai ảnh để bắt đầu. Ứng dụng sẽ tự nhận diện khuôn mặt, tóc, da, quần áo và nền.")
+        return
+
+    ui.step(3, "Chọn khuôn mặt", "Chọn người trong ảnh 1 và người cần thay trong ảnh 2")
+    c1, c2 = st.columns(2, gap="large")
+    with c1, st.container(border=True):
+        st.markdown("**Khuôn mặt trong ảnh 1**")
+        si = _pick_face("src", src, "Dùng khuôn mặt:", "Khuôn mặt được dùng (khung xanh)")
+    with c2, st.container(border=True):
+        st.markdown("**Khuôn mặt cần thay trong ảnh 2**")
+        di = _pick_face("dst", dst, "Thay khuôn mặt:", "Khuôn mặt sẽ bị thay (khung xanh)")
+    notes = src["notes"] + dst["notes"]
+    if notes:
+        with st.expander("ℹ️ Ghi chú kỹ thuật"):
+            for n in dict.fromkeys(notes):
+                st.caption("• " + n)
+
+    ui.step(4, "Tinh chỉnh & tạo ảnh 3", "Chọn phong cách, tinh chỉnh thêm nếu cần")
+    with st.container(border=True):
+        preset = st.radio("Phong cách hòa trộn", list(PRESETS), horizontal=True, key="preset")
+        v = PRESETS[preset]
+        with st.expander("🎛️ Tinh chỉnh nâng cao"):
+            feather = st.slider("Độ mềm mép vùng ghép (px)", 3, 30, v["feather"], key=f"feather_{preset}")
+            color = st.slider("Mức khớp màu da (%)", 0, 100, v["color"], key=f"color_{preset}")
+            poisson = st.slider("Hòa trộn Poisson ↔ Alpha mềm (%)", 0, 100, v["poisson"], key=f"poisson_{preset}")
+            keep = st.toggle("Giữ tóc / vật che của ảnh 2 ở mép khuôn mặt", value=True, key="keep_occ")
+            skin = st.toggle("Chỉ lấy vùng da của ảnh 1 (bỏ tóc, vật che)", value=True, key="use_skin")
+        params = ComposeParams(feather=feather, color_strength=color / 100, poisson_mix=poisson / 100,
+                               keep_occluders=keep, use_src_skin=skin)
+        if not consent:
+            st.info("🔒 Hãy tick cả hai ô cam kết ở bước 1 để mở khoá nút tạo ảnh.")
+        ready = consent and si is not None and di is not None
+        if st.button("✨ Tạo ảnh 3", type="primary", disabled=not ready) and ready:  # chặn thêm ở phía mã
+            _generate(src, dst, si, di, params)
+
+    _show_result(src, dst, si if si is not None else 0)

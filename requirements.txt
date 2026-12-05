@@ -1,0 +1,7 @@
+streamlit>=1.40.0
+numpy>=1.26.0
+Pillow>=10.0.0
+opencv-python-headless>=4.9.0
+requests>=2.31.0
+# Bộ máy chính xác (468 điểm mốc + phân vùng cơ thể). Nếu bỏ dòng này app vẫn chạy ở chế độ cơ bản.
+mediapipe>=0.10.14
